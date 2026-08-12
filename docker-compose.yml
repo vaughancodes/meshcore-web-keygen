@@ -1,0 +1,41 @@
+# The services use host networking: the server binds 0.0.0.0:8787 directly on
+# the host, making it reachable from your LAN at http://<host-ip>:8787/ with no
+# port mapping. (If you prefer an isolated bridge network, remove
+# `network_mode: host` and add `ports: ["8787:8787"]`.)
+services:
+  # CPU-only (works everywhere):
+  #   docker compose up -d
+  keygen:
+    build: .
+    image: meshcore-web-keygen
+    container_name: meshcore-keygen
+    network_mode: host
+    restart: unless-stopped
+
+  # NVIDIA GPU (stop the CPU service first: docker compose down):
+  #   docker compose up -d keygen-gpu
+  # Requires the NVIDIA Container Toolkit on the host
+  # (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+  # NVIDIA_DRIVER_CAPABILITIES must include "graphics" for Vulkan to work.
+  keygen-gpu:
+    build: .
+    image: meshcore-web-keygen
+    container_name: meshcore-keygen-gpu
+    network_mode: host
+    restart: unless-stopped
+    profiles: ["gpu"]
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: graphics,compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Non-NVIDIA GPUs (AMD/Intel via Mesa): copy the keygen service, add the
+  # device mapping below, and add "mesa-vulkan-drivers" to the apt-get install
+  # line in the Dockerfile.
+  #   devices:
+  #     - /dev/dri:/dev/dri

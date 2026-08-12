@@ -20,3 +20,6 @@ wasm/pkg/*.d.ts
 .env
 .env.local
 .env.*.local
+
+# Server build artifacts
+server/target/

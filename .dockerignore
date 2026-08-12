@@ -1,0 +1,10 @@
+.git
+server/target
+wasm/target
+wasm/src
+wasm/Cargo.toml
+wasm/Cargo.lock
+wasm/build.sh
+node_modules
+.claude
+.env*

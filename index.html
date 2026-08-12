@@ -467,7 +467,7 @@
                 <h4>About MeshCore Keys</h4>
                 <ul>
                     <li>Meshcore uses the first two characters of your public key as a node identifier. It is helpful to be able to select your node id to avoid collisions with neighbors.</li>
-                    <li>This key generator does all processing in your browser - keys never leave your device</li>
+                    <li>By default this key generator does all processing in your browser - keys never leave your device. When a processing server is available, an option appears to run the search on the server's CPU/GPU instead.</li>
                 </ul>
             </div>
 
@@ -529,15 +529,42 @@
             <form id="keygenForm">
                 <div class="form-group">
                     <label for="targetPrefix">Target Prefix (Hex):</label>
-                    <input type="text" id="targetPrefix" class="hex-input" 
-                           placeholder="Enter hex prefix (e.g., F8, F8A1, FFF, etc.)" 
+                    <input type="text" id="targetPrefix" class="hex-input"
+                           placeholder="Enter hex prefix (e.g., F8, F8A1, FFF, etc.)"
                            maxlength="8" pattern="[0-9A-Fa-f]+">
                     <small style="color: #7f8c8d; margin-top: 5px; display: block;">
-                        Enter any hex prefix (1-8 characters). Longer prefixes take longer to find.
+                        Enter any hex prefix (1–8 characters, or up to 16 with the toggle below).
+                        Longer prefixes take longer to find.
                     </small>
+                    <div style="margin-top: 10px;">
+                        <label style="display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: 14px; color: #7f8c8d; cursor: pointer;">
+                            <input type="checkbox" id="longPrefixToggle" style="width: auto; margin: 0;">
+                            Allow long prefixes (9–16 characters)
+                        </label>
+                        <div id="longPrefixWarning" class="warning-box" style="display: none; margin-top: 10px;">
+                            <strong>⚠️ Extreme difficulty:</strong> each extra hex character makes the search
+                            <strong>16× harder</strong>. Prefixes beyond ~8 characters can take days, years, or
+                            longer even on a fast GPU — 16 characters is effectively infeasible. Enable only if
+                            you know what you're doing.
+                        </div>
+                    </div>
                     <div id="prefixInfo" style="margin-top: 10px; padding: 10px; background: #f8f9fa; border-radius: 8px; border-left: 4px solid #667eea; display: none;">
                         <div style="font-weight: 600; color: #2c3e50; margin-bottom: 5px;">📊 Difficulty Estimate</div>
                         <div id="prefixDifficulty" style="font-size: 14px; color: #34495e;"></div>
+                    </div>
+                </div>
+
+                <div class="form-group" id="processingGroup" style="display: none;">
+                    <label for="processingMode">Processing:</label>
+                    <select id="processingMode">
+                        <option value="browser" selected>In your browser (private — keys never leave your device)</option>
+                        <option value="server">On the server (faster — key is generated server-side)</option>
+                    </select>
+                    <small id="serverInfo" style="color: #7f8c8d; margin-top: 5px; display: block;"></small>
+                    <div id="serverPrivacyNote" class="warning-box" style="display: none; margin-top: 10px;">
+                        <strong>⚠️ Server mode:</strong> the key pair is generated on the server and sent to
+                        your browser over this connection. Only use a server you own or trust, ideally on
+                        localhost or your own LAN (or behind HTTPS).
                     </div>
                 </div>
 
@@ -644,6 +671,12 @@
                 this.generationMode = 'wasm';
                 this.jsFallbackModule = null;
                 this.jsFallbackReason = null;
+                this.processingMode = 'browser'; // 'browser' | 'server'
+                this.serverCaps = null;          // /api/capabilities response, if a server is present
+                this.eventSource = null;
+                this.serverBackendInUse = null;
+                this.cancelServerSearch = null;
+                this.libraryLoaded = false;
                 this.perfDebug = new URLSearchParams(window.location.search).get('perfDebug') === '1';
                 this.perfStats = this.createEmptyPerfStats();
             }
@@ -688,76 +721,47 @@
                 };
             }
 
-            async initialize() {
-                if (!this.initialized) {
-                    let libraryUrl = null;
+            async initializeLibrary() {
+                if (this.libraryLoaded) return;
+                const sources = [
+                    'https://unpkg.com/noble-ed25519@latest',
+                    'https://cdn.jsdelivr.net/npm/noble-ed25519@latest',
+                    'https://esm.sh/noble-ed25519@latest',
+                    'https://cdn.skypack.dev/noble-ed25519',
+                    './noble-ed25519-offline-simple.js'
+                ];
+                for (const url of sources) {
                     try {
-                        // Use unpkg.com for the latest version (recommended)
-                        libraryUrl = 'https://unpkg.com/noble-ed25519@latest';
-                        nobleEd25519 = await import(libraryUrl);
-                        this.initialized = true;
-                        console.log('✓ noble-ed25519 library loaded successfully from unpkg.com');
-                        console.log('Available functions:', Object.keys(nobleEd25519));
+                        nobleEd25519 = await import(url);
+                        this.libraryUrl = url;
+                        console.log(`✓ noble-ed25519 library loaded from ${url}`);
+                        break;
                     } catch (error) {
-                        console.warn('Failed to load from unpkg.com, trying jsDelivr:', error.message);
-                        try {
-                            // Fallback to jsDelivr
-                            libraryUrl = 'https://cdn.jsdelivr.net/npm/noble-ed25519@latest';
-                            nobleEd25519 = await import(libraryUrl);
-                            this.initialized = true;
-                            console.log('✓ noble-ed25519 library loaded successfully from jsDelivr');
-                            console.log('Available functions:', Object.keys(nobleEd25519));
-                        } catch (fallbackError) {
-                            console.warn('Failed to load from jsDelivr, trying esm.sh:', fallbackError.message);
-                            try {
-                                // Fallback to esm.sh (alternative CDN)
-                                libraryUrl = 'https://esm.sh/noble-ed25519@latest';
-                                nobleEd25519 = await import(libraryUrl);
-                                this.initialized = true;
-                                console.log('✓ noble-ed25519 library loaded successfully from esm.sh');
-                                console.log('Available functions:', Object.keys(nobleEd25519));
-                            } catch (esmError) {
-                                console.warn('Failed to load from esm.sh, trying Skypack:', esmError.message);
-                                try {
-                                    // Fallback to Skypack
-                                    libraryUrl = 'https://cdn.skypack.dev/noble-ed25519';
-                                    nobleEd25519 = await import(libraryUrl);
-                                    this.initialized = true;
-                                    console.log('✓ noble-ed25519 library loaded successfully from Skypack');
-                                    console.log('Available functions:', Object.keys(nobleEd25519));
-                                } catch (skypackError) {
-                                    console.warn('Failed to load from Skypack, trying offline fallback:', skypackError.message);
-                                    try {
-                                        // Final fallback: offline version
-                                        libraryUrl = './noble-ed25519-offline-simple.js';
-                                        nobleEd25519 = await import(libraryUrl);
-                                        this.initialized = true;
-                                        console.log('✓ noble-ed25519 library loaded successfully (offline fallback)');
-                                        console.log('Available functions:', Object.keys(nobleEd25519));
-                                    } catch (offlineError) {
-                                        console.error('Failed to load noble-ed25519 library from all sources:', offlineError);
-                                        throw new Error('Failed to load Ed25519 library. Please check your internet connection and ensure noble-ed25519-offline-simple.js is available.');
-                                    }
-                                }
-                            }
-                        }
+                        console.warn(`Failed to load noble-ed25519 from ${url}:`, error.message);
                     }
-                    
-                    // Store the library URL for workers to use (they'll import from the same URL)
-                    this.libraryUrl = libraryUrl;
-
-                    // Initialize Web Workers with WASM acceleration
-                    if (typeof WebAssembly === 'undefined') {
-                        await this.loadJsFallback('WebAssembly is not available in this browser.');
-                    } else {
-                        try {
-                            await this.initializeWorkers();
-                        } catch (workerInitError) {
-                            await this.loadJsFallback(`WASM worker init failed: ${workerInitError.message}`);
-                        }
-                    }
-                    this.initialized = true;
                 }
+                if (!nobleEd25519) {
+                    throw new Error('Failed to load Ed25519 library. Please check your internet connection and ensure noble-ed25519-offline-simple.js is available.');
+                }
+                this.libraryLoaded = true;
+            }
+
+            async initialize() {
+                // Library is needed in all modes (used to validate results);
+                // workers only for in-browser generation.
+                await this.initializeLibrary();
+                if (this.initialized) return;
+
+                if (typeof WebAssembly === 'undefined') {
+                    await this.loadJsFallback('WebAssembly is not available in this browser.');
+                } else {
+                    try {
+                        await this.initializeWorkers();
+                    } catch (workerInitError) {
+                        await this.loadJsFallback(`WASM worker init failed: ${workerInitError.message}`);
+                    }
+                }
+                this.initialized = true;
             }
 
             async initializeWorkers() {
@@ -931,11 +935,67 @@
                 });
             }
 
+            // Run the search on the key generation server (SSE stream).
+            // Resolves with the match, or null if stopped; rejects on server errors.
+            serverSearch(targetPrefix) {
+                return new Promise((resolve, reject) => {
+                    const url = `/api/search?prefix=${encodeURIComponent(targetPrefix)}&backend=auto`;
+                    const es = new EventSource(url);
+                    this.eventSource = es;
+                    let settled = false;
+                    let gotFirstEvent = false;
+                    const finish = (fn, value) => {
+                        if (settled) return;
+                        settled = true;
+                        es.close();
+                        this.eventSource = null;
+                        this.cancelServerSearch = null;
+                        fn(value);
+                    };
+                    this.cancelServerSearch = () => finish(resolve, null);
+
+                    es.addEventListener('started', (e) => {
+                        gotFirstEvent = true;
+                        const data = JSON.parse(e.data);
+                        this.serverBackendInUse = data.adapter
+                            ? `GPU (${data.adapter})`
+                            : data.backend.toUpperCase();
+                    });
+                    es.addEventListener('progress', (e) => {
+                        gotFirstEvent = true;
+                        this.attempts = JSON.parse(e.data).attempts;
+                    });
+                    es.addEventListener('match', (e) => {
+                        const data = JSON.parse(e.data);
+                        if (data.attempts) this.attempts = data.attempts;
+                        finish(resolve, {
+                            publicKey: data.publicKey,
+                            privateKey: data.privateKey,
+                            matches: true
+                        });
+                    });
+                    es.addEventListener('stopped', () => finish(resolve, null));
+                    // Fires both for our named "error" events (e.data set) and
+                    // for transport-level failures (no data).
+                    es.addEventListener('error', (e) => {
+                        if (e.data) {
+                            finish(reject, new Error(JSON.parse(e.data).message || 'Server error'));
+                        } else if (this.stopRequested) {
+                            finish(resolve, null);
+                        } else if (!gotFirstEvent) {
+                            finish(reject, new Error('Could not start the server-side search. The server may be busy with another search, or unreachable.'));
+                        } else {
+                            finish(reject, new Error('Lost connection to the key generation server.'));
+                        }
+                    });
+                });
+            }
+
             // Validate that a generated keypair is correct (matches Python implementation)
             async validateKeypair(privateKeyHex, publicKeyHex) {
                 try {
                     // Ensure library is loaded
-                    await this.initialize();
+                    await this.initializeLibrary();
                     
                     // Convert hex strings back to Uint8Array
                     const privateKeyBytes = new Uint8Array(
@@ -1066,9 +1126,11 @@
 
                     // Update progress text
                     const progressText = document.getElementById('progressText');
-                    const method = this.generationMode === 'js-fallback'
-                        ? 'JS fallback'
-                        : `${this.workers.length} WASM workers`;
+                    const method = this.processingMode === 'server'
+                        ? `server ${this.serverBackendInUse || ''}`.trim()
+                        : (this.generationMode === 'js-fallback'
+                            ? 'JS fallback'
+                            : `${this.workers.length} WASM workers`);
                     let progressLine = `${this.attempts.toLocaleString()} attempts | ${Math.round(rate).toLocaleString()} keys/sec | ${elapsed.toFixed(1)}s elapsed [${method}]`;
 
                     if (this.perfDebug) {
@@ -1115,7 +1177,9 @@
 
                 try {
                     let matched = null;
-                    if (this.generationMode === 'js-fallback') {
+                    if (this.processingMode === 'server') {
+                        matched = await this.serverSearch(targetPrefix);
+                    } else if (this.generationMode === 'js-fallback') {
                         matched = await this.startJsFallbackSearch(targetPrefix);
                     } else {
                         try {
@@ -1164,7 +1228,11 @@
             stop() {
                 this.isRunning = false;
                 this.stopRequested = true;
-                if (this.generationMode === 'wasm') {
+                if (this.cancelServerSearch) {
+                    // Closing the EventSource disconnects the SSE stream, which
+                    // cancels the job server-side.
+                    this.cancelServerSearch();
+                } else if (this.generationMode === 'wasm') {
                     this.stopWorkers();
                 }
                 if (this.updateInterval) {
@@ -1259,8 +1327,9 @@
                 attemptsText = Math.round(expectedAttempts).toLocaleString();
             }
             
-            // Calculate estimated time (use current rate if provided, otherwise default to 10k keys/sec)
-            const estimatedKeysPerSecond = currentRate || 10000;
+            // Calculate estimated time (use current rate if provided, otherwise
+            // the server's benchmarked rate in server mode, or 10k keys/sec)
+            const estimatedKeysPerSecond = currentRate || defaultRateEstimate();
             const estimatedSeconds = expectedAttempts / estimatedKeysPerSecond;
             
             let timeText;
@@ -1288,7 +1357,7 @@
                 }
                 rateText += ' keys/sec';
             } else {
-                rateText = '10k keys/sec';
+                rateText = `${formatRate(defaultRateEstimate())} keys/sec`;
             }
             
             // Determine difficulty level
@@ -1328,6 +1397,83 @@
             
             prefixInfo.style.display = 'block';
         }
+
+        // Baseline keys/sec used for estimates before a search starts.
+        function defaultRateEstimate() {
+            if (keyGenerator.processingMode === 'server' && keyGenerator.serverCaps) {
+                const caps = keyGenerator.serverCaps;
+                const rate = caps.default_backend === 'gpu'
+                    ? caps.gpu.keys_per_sec
+                    : caps.cpu.keys_per_sec;
+                if (rate) return rate;
+            }
+            return 10000;
+        }
+
+        function formatRate(rate) {
+            if (rate >= 1e6) return `${(rate / 1e6).toFixed(1)}M`;
+            if (rate >= 1e3) return `${(rate / 1e3).toFixed(0)}k`;
+            return `${rate}`;
+        }
+
+        // Detect an optional key generation server (present when this page is
+        // served by meshcore-keygen-server instead of static hosting).
+        async function detectServer() {
+            try {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 2500);
+                const resp = await fetch('/api/capabilities', { signal: controller.signal });
+                clearTimeout(timer);
+                if (!resp.ok) return;
+                const caps = await resp.json();
+                if (caps.server !== 'meshcore-keygen-server') return;
+
+                keyGenerator.serverCaps = caps;
+                const parts = [];
+                parts.push(`CPU ${caps.cpu.cores} cores` +
+                    (caps.cpu.keys_per_sec ? ` (~${formatRate(caps.cpu.keys_per_sec)} keys/sec)` : ''));
+                if (caps.gpu.available) {
+                    parts.push(`GPU ${caps.gpu.adapter}` +
+                        (caps.gpu.keys_per_sec ? ` (~${formatRate(caps.gpu.keys_per_sec)} keys/sec)` : ''));
+                }
+                document.getElementById('serverInfo').textContent =
+                    `Server detected: ${parts.join(' · ')} — server mode will use the ${caps.default_backend.toUpperCase()}`;
+                document.getElementById('processingGroup').style.display = 'block';
+                console.log('✓ Key generation server detected:', caps);
+            } catch (e) {
+                // No server (static hosting) - keep the selector hidden.
+            }
+        }
+
+        const processingModeSelect = document.getElementById('processingMode');
+        processingModeSelect.addEventListener('change', () => {
+            keyGenerator.processingMode = processingModeSelect.value;
+            document.getElementById('serverPrivacyNote').style.display =
+                processingModeSelect.value === 'server' ? 'block' : 'none';
+            const prefix = targetPrefixInput.value.trim().toUpperCase();
+            if (/^[0-9A-F]+$/.test(prefix)) {
+                updateDifficultyEstimate(prefix);
+            }
+        });
+
+        detectServer();
+
+        // Long-prefix toggle: unlocks 9–16 hex characters behind a warning.
+        const longPrefixToggle = document.getElementById('longPrefixToggle');
+        function maxPrefixLen() {
+            return longPrefixToggle.checked ? 16 : 8;
+        }
+        longPrefixToggle.addEventListener('change', () => {
+            targetPrefixInput.maxLength = maxPrefixLen();
+            document.getElementById('longPrefixWarning').style.display =
+                longPrefixToggle.checked ? 'block' : 'none';
+            // Re-validate the current value against the new limit.
+            const prefix = targetPrefixInput.value.trim().toUpperCase();
+            checkReservedPrefix(prefix);
+            if (/^[0-9A-F]+$/.test(prefix)) {
+                updateDifficultyEstimate(prefix);
+            }
+        });
 
         // Update difficulty estimate when user types
         targetPrefixInput.addEventListener('input', (e) => {
@@ -1376,7 +1522,7 @@
             } else {
                 // Enable the Generate Key button if prefix is valid and not reserved
                 // Only enable if prefix is not empty, valid hex, and within length limit
-                if (prefix.length > 0 && /^[0-9A-F]+$/.test(prefix) && prefix.length <= 8) {
+                if (prefix.length > 0 && /^[0-9A-F]+$/.test(prefix) && prefix.length <= maxPrefixLen()) {
                     generateBtn.disabled = false;
                 } else if (prefix.length === 0) {
                     // Disable if empty
@@ -1389,8 +1535,11 @@
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
 
-            // Check if Web Crypto API is available
-            if (typeof crypto === 'undefined' || typeof crypto.subtle === 'undefined') {
+            // Secure random values are required in all modes. (crypto.subtle is
+            // only present in secure contexts - https or localhost - and is not
+            // needed by the WASM or server paths, so plain http:// on a LAN
+            // still works.)
+            if (typeof crypto === 'undefined' || typeof crypto.getRandomValues === 'undefined') {
                 showError('Error: Web Crypto API is not available in this browser.');
                 return;
             }
@@ -1403,8 +1552,12 @@
                 return;
             }
 
-            if (targetPrefix.length === 0 || targetPrefix.length > 8) {
-                showError('Prefix must be between 1 and 8 characters long.');
+            if (targetPrefix.length === 0 || targetPrefix.length > maxPrefixLen()) {
+                if (targetPrefix.length > 8 && !longPrefixToggle.checked) {
+                    showError('Prefixes longer than 8 characters require enabling "Allow long prefixes".');
+                } else {
+                    showError(`Prefix must be between 1 and ${maxPrefixLen()} characters long.`);
+                }
                 return;
             }
 
@@ -1432,15 +1585,21 @@
             stopBtn.className = 'btn btn-secondary';
 
             try {
-                // Initialize the key generator (loads the Ed25519 library)
-                document.getElementById('progressText').textContent = 'Loading Ed25519 library...';
-                await keyGenerator.initialize();
-                
-                // Update progress text with parallelization method
-                if (keyGenerator.generationMode === 'js-fallback') {
-                    document.getElementById('progressText').textContent = 'Using pure JavaScript fallback mode...';
-                } else if (keyGenerator.workers.length > 0) {
-                    document.getElementById('progressText').textContent = `Initialized ${keyGenerator.workers.length} WASM workers for parallel generation...`;
+                if (keyGenerator.processingMode === 'server') {
+                    // Only the validation library is needed locally.
+                    document.getElementById('progressText').textContent = 'Starting server-side search...';
+                    await keyGenerator.initializeLibrary();
+                } else {
+                    // Initialize the key generator (loads the Ed25519 library)
+                    document.getElementById('progressText').textContent = 'Loading Ed25519 library...';
+                    await keyGenerator.initialize();
+
+                    // Update progress text with parallelization method
+                    if (keyGenerator.generationMode === 'js-fallback') {
+                        document.getElementById('progressText').textContent = 'Using pure JavaScript fallback mode...';
+                    } else if (keyGenerator.workers.length > 0) {
+                        document.getElementById('progressText').textContent = `Initialized ${keyGenerator.workers.length} WASM workers for parallel generation...`;
+                    }
                 }
                 
                 const result = await keyGenerator.generateVanityKey(targetPrefix, targetPrefix.length);
@@ -1577,7 +1736,12 @@
         const urlPrefix = getUrlParameter('prefix');
         if (urlPrefix) {
             const cleanPrefix = urlPrefix.trim().toUpperCase();
-            if (/^[0-9A-F]+$/.test(cleanPrefix) && cleanPrefix.length <= 8) {
+            if (/^[0-9A-F]+$/.test(cleanPrefix) && cleanPrefix.length <= 16) {
+                // Auto-enable the long-prefix toggle if the URL asks for >8.
+                if (cleanPrefix.length > 8) {
+                    longPrefixToggle.checked = true;
+                    longPrefixToggle.dispatchEvent(new Event('change'));
+                }
                 targetPrefixInput.value = cleanPrefix;
                 updateDifficultyEstimate(cleanPrefix);
                 checkReservedPrefix(cleanPrefix);
